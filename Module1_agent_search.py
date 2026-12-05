@@ -1,208 +1,392 @@
+"""
+Name: [Enter student name]
+Roll Number: [Enter roll number]
+Course Code: [Enter course code]
+Module: 1 — Agent & Search
+Project: IESCO Power-Fault Repair Crew — AI-Based Smart Fault Response and Routing System
 
+Implements a model-based reflex repair-crew agent and from-scratch BFS, DFS and A*
+search on weighted grids. BFS/DFS minimize number of moves; A* minimizes weighted
+travel cost using an admissible Manhattan heuristic.
+"""
 from collections import deque
-import heapq, time
-import matplotlib.pyplot as plt
-from matplotlib.colors import ListedColormap
-from matplotlib.patches import Patch
+import math
+import heapq
+import time
+try:
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+except ImportError:
+    plt = None
+    ListedColormap = None
+    Patch = None
 
-# 1 = normal cell, 0 = blocked cell, values above 1 = travel cost
-grid = [[1] * 10 for _ in range(10)]
-blocked = [(1,3),(2,3),(3,3),(4,3),(5,6),(6,6),(7,6),
-           (3,7),(4,7),(5,7),(8,2),(8,3)]
-costs = {(2,5):4,(2,6):3,(3,5):5,(6,2):3,(6,3):4,(7,3):2}
+# Grid convention: 0 = blocked; 1 = normal; values > 1 = higher entry cost.
+DIRECTIONS = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
-for r, c in blocked:
-    grid[r][c] = 0
-for (r, c), cost in costs.items():
-    grid[r][c] = cost
 
-start, goal = (0, 0), (9, 9)
-print("Grid:", len(grid), "x", len(grid[0]), "| Start:", start, "| Goal:", goal)
+def validate_grid(grid, start, goal):
+    """Validate a rectangular grid and ensure start/goal are traversable."""
+    if not isinstance(grid, (list, tuple)) or not grid:
+        raise ValueError("Grid must be a non-empty 2D list or tuple.")
+    if not all(isinstance(row, (list, tuple)) for row in grid):
+        raise ValueError("Every grid row must be a list or tuple.")
 
-class RepairCrewAgent:
-    """Model-based reflex agent with a small internal memory."""
-    def __init__(self, start):
-        self.visited_cells = [start]
-        self.blocked_cells_found = []
-        self.last_action = "start"
+    width = len(grid[0])
+    if width == 0 or any(len(row) != width for row in grid):
+        raise ValueError("Grid must be rectangular and have at least one column.")
 
-    def sense_neighbours(self, grid, pos):
-        """Sense only the four neighbouring cells (partial observability)."""
-        r, c = pos
-        cells = [(r-1,c), (r+1,c), (r,c-1), (r,c+1)]
-        percept = [(p, grid[p[0]][p[1]] == 0) for p in cells
-                   if 0 <= p[0] < len(grid) and 0 <= p[1] < len(grid[0])]
-        self.blocked_cells_found = list(set(self.blocked_cells_found) |
-                                       {p for p, blocked in percept if blocked})
-        return percept
+    for row in grid:
+        for value in row:
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value < 0):
+                raise ValueError("Cell costs must be finite, non-negative numbers.")
 
-    def choose_action(self, grid, pos, goal):
-        """Rules: reached goal=alert, new route=move, stuck=re-plan, surrounded=wait."""
-        if pos == goal:
-            action, nxt = "alert", pos
-        else:
-            percept = self.sense_neighbours(grid, pos)
-            open_cells = [p for p, blocked in percept if not blocked]
-            new_cells = [p for p in open_cells if p not in self.visited_cells]
-            if new_cells:
-                action, nxt = "move", new_cells[0]
-                self.visited_cells.append(nxt)
-            elif open_cells:
-                action, nxt = "re-plan", pos
-            else:
-                action, nxt = "wait", pos
-        self.last_action = action
-        return action, nxt
+    rows = len(grid)
+    for label, point in (("start", start), ("goal", goal)):
+        if (not isinstance(point, (tuple, list)) or len(point) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in point)):
+            raise ValueError(f"{label} must be an (row, column) integer pair.")
+        r, c = point
+        if not (0 <= r < rows and 0 <= c < width):
+            raise ValueError(f"{label} is outside the grid.")
+        if grid[r][c] <= 0:
+            raise ValueError(f"{label} cell is blocked.")
+    return rows, width
 
-    def show_internal_state(self):
-        return {"visited_cells": self.visited_cells,
-                "blocked_cells_found": self.blocked_cells_found,
-                "last_action": self.last_action}
-
-    def performance_measure(self):
-        """Simple score: reward movement and goal alert; penalise waiting."""
-        return len(self.visited_cells) - len(self.blocked_cells_found)
-
-def run_agent_test(name, test_grid, pos, target):
-    agent = RepairCrewAgent(pos)
-    percept = agent.sense_neighbours(test_grid, pos)
-    if name.startswith("Scenario 3"):
-        agent.visited_cells += [p for p, blocked in percept
-                                if not blocked and p not in agent.visited_cells]
-    action, nxt = agent.choose_action(test_grid, pos, target)
-    print(f"\n{name}\nPercept: {percept}\nInternal state: {agent.show_internal_state()}")
-    print("Action:", action, "| Next position:", nxt,
-          "| Performance score:", agent.performance_measure())
-
-# Five scenarios: move, alert, re-plan, wait, and sense a blocked neighbour.
-open_grid = [[1]*3 for _ in range(3)]
-blocked_grid = [[0]*3 for _ in range(3)]; blocked_grid[1][1] = 1
-corner_grid = [[1]*3 for _ in range(3)]; corner_grid[0][1] = 0
-
-run_agent_test("Scenario 1 - Move", open_grid, (1,1), (2,2))
-run_agent_test("Scenario 2 - Alert", open_grid, (1,1), (1,1))
-run_agent_test("Scenario 3 - Re-plan", open_grid, (1,1), (2,2))
-run_agent_test("Scenario 4 - Wait", blocked_grid, (1,1), (2,2))
-run_agent_test("Scenario 5 - Move with blocked cell sensed", corner_grid, (0,0), (2,2))
 
 def neighbours(grid, cell):
+    """Return traversable four-direction neighbours in a fixed order."""
+    rows, cols = len(grid), len(grid[0])
     r, c = cell
-    return [(x,y) for x,y in [(r-1,c),(r+1,c),(r,c-1),(r,c+1)]
-            if 0 <= x < len(grid) and 0 <= y < len(grid[0]) and grid[x][y] != 0]
+    return [(r + dr, c + dc) for dr, dc in DIRECTIONS
+            if 0 <= r + dr < rows and 0 <= c + dc < cols
+            and grid[r + dr][c + dc] > 0]
+
 
 def path_cost(grid, path):
-    return sum(grid[r][c] for r,c in path[1:])
+    """Sum the entry costs of all cells after the starting cell."""
+    if not path:
+        return 0
+    return sum(grid[r][c] for r, c in path[1:])
 
-def make_path(parent, goal):
+
+def reconstruct_path(parent, goal):
+    """Reconstruct a path from predecessor links."""
     path = []
-    while goal is not None:
-        path.append(goal)
-        goal = parent[goal]
+    current = goal
+    while current is not None:
+        path.append(current)
+        current = parent[current]
     return path[::-1]
 
+
 def bfs(grid, start, goal):
-    """Breadth-First Search: explores in queue order."""
-    q, parent, expanded = deque([start]), {start: None}, 0
-    while q:
-        cell = q.popleft(); expanded += 1
+    """Breadth-first search: finds a minimum-move path, not a minimum-cost path."""
+    validate_grid(grid, start, goal)
+    queue = deque([start])
+    parent = {start: None}
+    expanded = 0
+    while queue:
+        cell = queue.popleft()
+        expanded += 1
         if cell == goal:
-            path = make_path(parent, goal)
+            path = reconstruct_path(parent, goal)
             return path, path_cost(grid, path), expanded
         for nxt in neighbours(grid, cell):
             if nxt not in parent:
-                parent[nxt] = cell; q.append(nxt)
-    return None, 0, expanded
+                parent[nxt] = cell
+                queue.append(nxt)
+    return None, None, expanded
+
 
 def dfs(grid, start, goal):
-    """Depth-First Search: explores in stack order."""
-    stack, parent, expanded = [start], {start: None}, 0
+    """Depth-first search: finds a path when one exists; not guaranteed optimal."""
+    validate_grid(grid, start, goal)
+    stack = [start]
+    parent = {start: None}
+    expanded = 0
     while stack:
-        cell = stack.pop(); expanded += 1
+        cell = stack.pop()
+        expanded += 1
         if cell == goal:
-            path = make_path(parent, goal)
+            path = reconstruct_path(parent, goal)
             return path, path_cost(grid, path), expanded
         for nxt in neighbours(grid, cell):
             if nxt not in parent:
-                parent[nxt] = cell; stack.append(nxt)
-    return None, 0, expanded
+                parent[nxt] = cell
+                stack.append(nxt)
+    return None, None, expanded
+
 
 def manhattan(cell, goal):
-    # Admissible: each move costs at least 1, so this never overestimates.
-    return abs(cell[0]-goal[0]) + abs(cell[1]-goal[1])
+    """Admissible for four-way movement when every traversable entry cost is >= 1."""
+    return abs(cell[0] - goal[0]) + abs(cell[1] - goal[1])
+
 
 def astar(grid, start, goal):
-    """A* chooses the lowest actual cost plus estimated remaining cost."""
-    queue, parent, cost, expanded = [(0, start)], {start: None}, {start: 0}, 0
-    while queue:
-        _, cell = heapq.heappop(queue); expanded += 1
-        if cell == goal:
-            return make_path(parent, goal), cost[goal], expanded
-        for nxt in neighbours(grid, cell):
-            new_cost = cost[cell] + grid[nxt[0]][nxt[1]]
-            if nxt not in cost or new_cost < cost[nxt]:
-                cost[nxt], parent[nxt] = new_cost, cell
-                heapq.heappush(queue, (new_cost + manhattan(nxt, goal), nxt))
-    return None, 0, expanded
+    """A* weighted shortest path; skips stale heap entries and reopens improved nodes."""
+    validate_grid(grid, start, goal)
+    # Scale Manhattan distance by the cheapest traversable entry cost.
+    # This keeps the heuristic admissible even for fractional cell costs.
+    min_step_cost = min(value for row in grid for value in row if value > 0)
 
-def compare_search_algorithms(grid, start, goal):
-    """Compare path length, cost, expanded nodes and execution time."""
+    def heuristic(cell):
+        return min_step_cost * manhattan(cell, goal)
+
+    counter = 0
+    frontier = [(heuristic(start), 0, counter, start)]
+    parent = {start: None}
+    best_g = {start: 0}
+    expanded = 0
+    while frontier:
+        _, queued_g, _, cell = heapq.heappop(frontier)
+        # Ignore an outdated queue entry if a cheaper route was found later.
+        if queued_g != best_g.get(cell):
+            continue
+        expanded += 1
+        if cell == goal:
+            path = reconstruct_path(parent, goal)
+            return path, best_g[goal], expanded
+        for nxt in neighbours(grid, cell):
+            new_g = best_g[cell] + grid[nxt[0]][nxt[1]]
+            if new_g < best_g.get(nxt, float("inf")):
+                best_g[nxt] = new_g
+                parent[nxt] = cell
+                counter += 1
+                f_score = new_g + heuristic(nxt)
+                heapq.heappush(frontier, (f_score, new_g, counter, nxt))
+    return None, None, expanded
+
+
+class RepairCrewAgent:
+    """Model-based reflex agent with neighbour sensing and route replanning."""
+    def __init__(self, start):
+        self.position = tuple(start)
+        self.visited_cells = [tuple(start)]
+        self.blocked_cells_found = set()
+        self.last_action = "start"
+        self.current_route = None
+
+    def sense_neighbours(self, grid, pos=None):
+        """Sense adjacent cells only; return (cell, blocked) percepts."""
+        pos = tuple(self.position if pos is None else pos)
+        percepts = []
+        for dr, dc in DIRECTIONS:
+            cell = (pos[0] + dr, pos[1] + dc)
+            r, c = cell
+            if 0 <= r < len(grid) and 0 <= c < len(grid[0]):
+                blocked = grid[r][c] == 0
+                percepts.append((cell, blocked))
+                if blocked:
+                    self.blocked_cells_found.add(cell)
+        return percepts
+
+    def _move_to(self, nxt):
+        self.position = nxt
+        if nxt not in self.visited_cells:
+            self.visited_cells.append(nxt)
+        self.last_action = "move"
+        return self.last_action, nxt
+
+    def choose_action(self, grid, goal, known_route=None):
+        """Alert at goal; follow a valid route; otherwise calculate a new A* route."""
+        # Validate the grid and current position first. A blocked/out-of-range
+        # destination is not a programming crash for the agent: it must wait.
+        validate_grid(grid, self.position, self.position)
+        if (not isinstance(goal, (tuple, list)) or len(goal) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in goal)):
+            raise ValueError("goal must be an (row, column) integer pair.")
+        goal = tuple(goal)
+        if not (0 <= goal[0] < len(grid) and 0 <= goal[1] < len(grid[0])):
+            raise ValueError("goal is outside the grid.")
+        if grid[goal[0]][goal[1]] == 0:
+            self.last_action = "wait"
+            self.sense_neighbours(grid)
+            return self.last_action, self.position
+
+        if self.position == goal:
+            self.last_action = "alert"
+            return self.last_action, self.position
+
+        percepts = self.sense_neighbours(grid)
+        open_cells = [cell for cell, blocked in percepts if not blocked]
+        route = known_route if known_route is not None else self.current_route
+
+        if route and len(route) > 1 and tuple(route[0]) == self.position:
+            if tuple(route[1]) in open_cells:
+                self.current_route = list(route[1:])
+                return self._move_to(tuple(route[1]))
+
+            # Planned next cell is blocked: calculate a replacement route.
+            self.last_action = "re-plan"
+            new_route, _, _ = astar(grid, self.position, goal)
+            self.current_route = new_route
+            if new_route is None:
+                self.last_action = "wait"
+            return self.last_action, self.position
+
+        # No usable route supplied: plan from the current position.
+        new_route, _, _ = astar(grid, self.position, goal)
+        self.current_route = new_route
+        if new_route is None:
+            self.last_action = "wait"
+            return self.last_action, self.position
+        if len(new_route) > 1:
+            return self._move_to(new_route[1])
+
+        self.last_action = "alert"
+        return self.last_action, self.position
+
+    def performance_measure(self):
+        """Demonstration score: unique visited cells minus blocked cells discovered."""
+        return len(set(self.visited_cells)) - len(self.blocked_cells_found)
+
+    def show_internal_state(self):
+        return {
+            "position": self.position,
+            "visited_cells": list(self.visited_cells),
+            "blocked_cells_found": sorted(self.blocked_cells_found),
+            "current_route": list(self.current_route) if self.current_route else None,
+            "last_action": self.last_action,
+        }
+
+
+def run_agent_scenarios():
+    """Print percept, internal state, action and score for five required scenarios."""
+    open_grid = [[1] * 3 for _ in range(3)]
+    enclosed_grid = [[0] * 3 for _ in range(3)]
+    enclosed_grid[1][1] = 1
+    blocked_neighbour_grid = [[1] * 3 for _ in range(3)]
+    blocked_neighbour_grid[0][1] = 0
+    reroute_grid = [[1] * 3 for _ in range(3)]
+    reroute_grid[0][1] = 0  # The next cell on the planned route is now blocked.
+
+    scenarios = [
+        ("Scenario 1 — Move", open_grid, (1, 1), (2, 2), None),
+        ("Scenario 2 — Alert", open_grid, (1, 1), (1, 1), None),
+        ("Scenario 3 — Re-plan after planned next cell is blocked", reroute_grid,
+         (1, 1), (2, 2), [(1, 1), (0, 1), (0, 2), (1, 2), (2, 2)]),
+        ("Scenario 4 — Wait", enclosed_grid, (1, 1), (0, 0), None),
+        ("Scenario 5 — Detect blocked neighbour", blocked_neighbour_grid, (0, 0), (2, 2), None),
+    ]
+    for name, test_grid, start, goal, route in scenarios:
+        agent = RepairCrewAgent(start)
+        percept = agent.sense_neighbours(test_grid)
+        action, next_pos = agent.choose_action(test_grid, goal, route)
+        print(f"\n{name}\nPercept: {percept}")
+        print(f"Action: {action} | Position: {next_pos}")
+        if name.startswith("Scenario 3") and action == "re-plan":
+            print(f"New route calculated by A*: {agent.current_route}")
+            follow_action, follow_pos = agent.choose_action(test_grid, goal)
+            print(f"Next action after replanning: {follow_action} | Next position: {follow_pos}")
+        print(f"Internal state: {agent.show_internal_state()}")
+        print(f"Score: {agent.performance_measure()}")
+
+
+def compare_search_algorithms(grid, start, goal, layout_name="Layout"):
+    """Run BFS, DFS and A* and return a comparable result table."""
     results = []
-    for name, fn in [("BFS", bfs), ("DFS", dfs), ("A*", astar)]:
-        t0 = time.perf_counter()
-        path, cost, expanded = fn(grid, start, goal)
-        elapsed = time.perf_counter() - t0
+    print(f"\n{layout_name}: {start} -> {goal}")
+    for name, function in (("BFS", bfs), ("DFS", dfs), ("A*", astar)):
+        started = time.perf_counter()
+        path, cost, expanded = function(grid, start, goal)
+        elapsed = time.perf_counter() - started
         if path is None:
-            print(name, ": No path exists")
-            length, cost = "No path", "No path"
+            print(f"{name}: No path exists")
+            path_length, display_cost = None, "No path"
         else:
-            print(f"\n{name} path: {path}\nTotal cost: {cost}")
-            length = len(path)
-        results.append([name, length, cost, expanded, round(elapsed, 6)])
-    print("\nAlgorithm | Path length | Path cost | Nodes expanded | Time (sec)")
-    for row in results: print(*row, sep=" | ")
+            print(f"{name} path: {path}\nTotal entry cost: {cost}")
+            path_length, display_cost = len(path), round(cost, 3)
+        results.append({
+            "Algorithm": name,
+            "Path length (cells)": path_length,
+            "Path cost": display_cost,
+            "Nodes expanded": expanded,
+            "Time (seconds)": round(elapsed, 6),
+        })
+    print("\nComparison:")
+    for row in results:
+        print(row)
+    reachable = [r for r in results
+                 if r["Algorithm"] == "A*" and r["Path length (cells)"] is not None]
+    if reachable:
+        print("Best for weighted travel cost: A* (it minimizes accumulated cell-entry cost).")
+    else:
+        print("No route is available for this layout.")
     return results
 
-comparison_results = compare_search_algorithms(grid, start, goal)
-print("\nBest for weighted routing: A*, because it considers travel cost and an admissible distance estimate.")
 
 def draw_grid(grid, path, start, goal, title):
-    """Plot blocked, costly and normal cells, plus the selected route."""
-    shown = [[1 if v == 0 else 2 if v > 1 else 0 for v in row] for row in grid]
+    """Visualise blocked cells, weighted cells, selected path, start and goal."""
+    if plt is None:
+        print("Matplotlib is not installed; skipping plot:", title)
+        return
+
+    display = [[1 if value == 0 else 2 if value > 1 else 0 for value in row]
+               for row in grid]
     if path:
-        for r,c in path:
-            if (r,c) not in (start, goal): shown[r][c] = 3
-    shown[start[0]][start[1]], shown[goal[0]][goal[1]] = 4, 5
-    plt.figure(figsize=(6,6))
-    plt.imshow(shown, cmap=ListedColormap(["white","black","orange","lightgreen","blue","red"]), vmin=0, vmax=5)
-    plt.xticks(range(len(grid[0]))); plt.yticks(range(len(grid))); plt.grid()
+        for r, c in path:
+            if (r, c) not in (start, goal):
+                display[r][c] = 3
+    display[start[0]][start[1]] = 4
+    display[goal[0]][goal[1]] = 5
+    plt.figure(figsize=(7, 6))
+    cmap = ListedColormap(["white", "black", "orange", "lightgreen", "blue", "red"])
+    plt.imshow(display, cmap=cmap, vmin=0, vmax=5)
+    plt.xticks(range(len(grid[0])))
+    plt.yticks(range(len(grid)))
+    plt.grid(color="gray", linewidth=0.5)
     plt.title(title)
-    plt.legend(handles=[Patch(color=c,label=n) for c,n in zip(
-        ["white","black","orange","lightgreen","blue","red"],
-        ["Normal","Blocked","Higher cost","Path","Start","Goal"])],
-        bbox_to_anchor=(1.02,1), loc="upper left")
+    colors = ["white", "black", "orange", "lightgreen", "blue", "red"]
+    labels = ["Normal", "Blocked", "Higher cost", "A* path", "Start", "Goal"]
+    plt.legend(handles=[Patch(color=c, label=l) for c, l in zip(colors, labels)],
+               bbox_to_anchor=(1.02, 1), loc="upper left")
+    plt.tight_layout()
     plt.show()
 
-best_path, best_cost, best_expanded = astar(grid, start, goal)
-draw_grid(grid, best_path, start, goal, "Layout 1: A* path")
 
-# Layout 2: another arrangement of blocked and higher-cost cells.
-grid_2 = [[1]*10 for _ in range(10)]
-for r,c in [(0,4),(1,4),(2,4),(3,4),(5,2),(5,3),(5,4),(6,7),(7,7),(8,7)]:
-    grid_2[r][c] = 0
-grid_2[2][6], grid_2[3][6], grid_2[6][3] = 3, 4, 2
+def build_layouts():
+    """Create three deterministic 10x10 layouts; the third separates start and goal."""
+    grid1 = [[1] * 10 for _ in range(10)]
+    for r, c in [(1, 3), (2, 3), (3, 3), (4, 3), (5, 6), (6, 6),
+                 (7, 6), (3, 7), (4, 7), (5, 7), (8, 2), (8, 3)]:
+        grid1[r][c] = 0
+    for (r, c), cost in {(2, 5): 4, (2, 6): 3, (3, 5): 5,
+                         (6, 2): 3, (6, 3): 4, (7, 3): 2}.items():
+        grid1[r][c] = cost
 
-# Layout 3: a complete blocked column makes the goal unreachable.
-grid_3 = [[1]*10 for _ in range(10)]
-for r in range(10): grid_3[r][5] = 0
+    grid2 = [[1] * 10 for _ in range(10)]
+    for r, c in [(0, 4), (1, 4), (2, 4), (3, 4), (5, 2), (5, 3),
+                 (5, 4), (6, 7), (7, 7), (8, 7)]:
+        grid2[r][c] = 0
+    grid2[2][6], grid2[3][6], grid2[6][3] = 3, 4, 2
 
-def test_layout(name, test_grid):
-    print("\n", name)
-    compare_search_algorithms(test_grid, (0,0), (9,9))
-    path, cost, expanded = astar(test_grid, (0,0), (9,9))
-    if path is None: print("No path exists")
-    else: print("A* selected path cost:", cost)
-    draw_grid(test_grid, path, (0,0), (9,9), name + " - A*")
+    grid3 = [[1] * 10 for _ in range(10)]
+    for r in range(10):
+        grid3[r][5] = 0
+    return [("Layout 1 — Original weighted grid", grid1),
+            ("Layout 2 — Alternate obstacles and costs", grid2),
+            ("Layout 3 — Unreachable goal", grid3)]
 
-test_layout("Layout 1 - Original weighted grid", grid)
-test_layout("Layout 2 - Different blocked cells", grid_2)
-test_layout("Layout 3 - Unreachable goal", grid_3)
+
+def run_module1(show_plots=True):
+    """Run agent scenarios, compare algorithms on three layouts and return results."""
+    print("=" * 70, "\nMODULE 1 — AGENT & SEARCH\n", "=" * 70)
+    run_agent_scenarios()
+    all_results = {}
+    for name, grid in build_layouts():
+        results = compare_search_algorithms(grid, (0, 0), (9, 9), name)
+        all_results[name] = results
+        path, _, _ = astar(grid, (0, 0), (9, 9))
+        if show_plots:
+            draw_grid(grid, path, (0, 0), (9, 9), name + " — A* route")
+    return all_results
+
+
+if __name__ == "__main__":
+    try:
+        run_module1()
+    except (ValueError, IndexError, TypeError) as error:
+        print("Module 1 could not complete:", error)
